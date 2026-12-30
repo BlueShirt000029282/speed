@@ -1,0 +1,184 @@
+local genv = getgenv
+local gc = filtergc
+local upval = getupvalue
+local hook = hookfunction
+local restore = restorefunction
+local cwrap = newcclosure
+local clock = os.clock
+local stepped = game:GetService("RunService").RenderStepped
+
+genv().DS_BYPASS = nil
+
+local cfg = genv().du or {}
+genv().du = cfg
+
+cfg.cps = 12
+cfg.speed = 24
+cfg.vspeed = 55
+cfg.clamp = true
+cfg.aim = false
+cfg.point = nil
+
+local rs = game:GetService("ReplicatedStorage")
+local clickRate = rs:WaitForChild("ClickRate")
+local mainEvent = rs:WaitForChild("MAINEVENT")
+local gunShot = rs:WaitForChild("GunShot")
+local pulse = rs:WaitForChild("Pulse")
+local player = game:GetService("Players").LocalPlayer
+
+local ignore = function() end
+
+local function flags()
+    local f = gc("function", { Name = "Touched", Constants = { "Spy" } }, true)
+    if not f or not string.find(debug.info(f, "s") or "", "ReplicatedFirst.Pulse", 1, true) then
+        return nil
+    end
+    local t = upval(f, 1)
+    return type(t) == "table" and t or nil
+end
+
+local function seal(t)
+    table.clear(t)
+    local m = getmetatable(t) or {}
+    m.__newindex = ignore
+    setmetatable(t, m)
+end
+
+local function isSealed(t)
+    local m = getmetatable(t)
+    return m ~= nil and rawget(m, "__newindex") == ignore
+end
+
+local t = flags()
+if t then
+    seal(t)
+end
+
+local last
+local trail
+local lastT = 0
+
+local function clampRoot(now)
+    local char = player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then
+        last, trail = nil, nil
+        return
+    end
+    local p = root.Position
+    if not last or (last - p).Magnitude > 150 then
+        last, trail = p, p
+        lastT = now
+        return
+    end
+    local dt = now - lastT
+    lastT = now
+    if dt <= 0 then
+        return
+    end
+    local dx = Vector3.new(p.X - last.X, 0, p.Z - last.Z)
+    local dy = p.Y - last.Y
+    local hmax = cfg.speed * dt
+    local vmax = cfg.vspeed * dt
+    local horiz = dx.Magnitude > hmax and dx.Unit * hmax or dx
+    local vert = dy > vmax and vmax or (dy < -vmax and -vmax or dy)
+    local np = last + horiz + Vector3.new(0, vert, 0)
+    if (np - p).Magnitude > 1e-4 then
+        root.CFrame = root.CFrame - (p - np)
+    end
+    last, trail = np, np
+end
+
+local lr = rawget(getfenv(), "STATE")
+local connect = type(lr) == "table" and type(lr.connect) == "function"
+    and lr.connect or function(sig, fn)
+        return sig:Connect(fn)
+    end
+
+connect(player.CharacterAdded, function()
+    last, trail = nil, nil
+end)
+
+connect(stepped, function()
+    if cfg.clamp then
+        clampRoot(clock())
+    end
+end)
+
+pcall(restore, clickRate.FireServer)
+
+local fire = clickRate.FireServer
+local old = hook(fire, cwrap(function(self, ...)
+    if self == clickRate then
+        local n = tonumber((...)) or 0
+        if n > cfg.cps then
+            n = cfg.cps
+        elseif n < 0 then
+            n = 0
+        end
+        return old(self, n)
+    end
+    if self == pulse then
+        local a1, a2, a3, a4, a5 = ...
+        if type(a1) == "string" then
+            a2 = nil
+        end
+        if trail and typeof(a5) == "Vector3" then
+            a5 = trail
+        end
+        return old(self, a1, a2, a3, a4, a5)
+    end
+    if self == mainEvent then
+        local action, point = ...
+        if cfg.aim and cfg.point and action == "MOUSE" and typeof(point) == "Vector3" then
+            return old(self, action, cfg.point, select(3, ...))
+        end
+    elseif self == gunShot then
+        local tool, key, aim = ...
+        if cfg.aim and cfg.point and typeof(aim) == "Vector3" then
+            return old(self, tool, key, cfg.point, select(4, ...))
+        end
+    end
+    return old(self, ...)
+end))
+
+cfg.oldFire = old
+
+cfg.arm = function()
+    local e = flags()
+    if e then
+        seal(e)
+    end
+end
+
+cfg.setAim = function(target)
+    if target == nil then
+        cfg.point = nil
+    elseif typeof(target) == "Vector3" then
+        cfg.point = target
+    elseif typeof(target) == "Instance" then
+        local part = target:FindFirstChild("HumanoidRootPart") or (target:IsA("BasePart") and target)
+        if part then
+            cfg.point = part.Position
+        end
+    end
+end
+
+local lastCheck = 0
+connect(stepped, function()
+    local now = clock()
+    if now - lastCheck < 1 then
+        return
+    end
+    lastCheck = now
+    local e = flags()
+    if e and not isSealed(e) then
+        seal(e)
+    end
+end)
+
+if type(lr) == "table" and type(lr.onCleanup) == "function" then
+    lr.onCleanup(function()
+        pcall(restore, old)
+    end)
+end
